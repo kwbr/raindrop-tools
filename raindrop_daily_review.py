@@ -108,22 +108,48 @@ def parse_created(value: str) -> dt.datetime:
 
 
 def resolve_collection_id(client: RaindropClient, value: str) -> int:
-    if value.isdigit():
-        return int(value)
+    raw = str(value).strip()
+    lowered = raw.lower()
+
+    # Raindrop special/system collection aliases.
+    if lowered in {"unsorted", "-1"}:
+        return -1
+    if lowered in {"all", "all bookmarks", "0"}:
+        return 0
+
+    if raw.lstrip("-").isdigit():
+        return int(raw)
 
     collections = client.list_collections()
-    matches = [c for c in collections if c.get("title") == value]
-    if not matches:
-        available = ", ".join(sorted({c.get("title", "<untitled>") for c in collections}))
+
+    # Prefer exact title match first.
+    exact_matches = [c for c in collections if c.get("title") == raw]
+    if len(exact_matches) == 1:
+        return int(exact_matches[0]["_id"])
+    if len(exact_matches) > 1:
+        ids = ", ".join(str(c.get("_id")) for c in exact_matches)
         raise ValueError(
-            f"Collection '{value}' not found. Available collections: {available}"
+            f"Collection title '{raw}' is ambiguous. Matching ids: {ids}. Use numeric id instead."
         )
-    if len(matches) > 1:
-        ids = ", ".join(str(c.get("_id")) for c in matches)
+
+    # Fallback: case-insensitive title match.
+    ci_matches = [
+        c for c in collections if str(c.get("title", "")).strip().lower() == lowered
+    ]
+    if len(ci_matches) == 1:
+        return int(ci_matches[0]["_id"])
+    if len(ci_matches) > 1:
+        ids = ", ".join(str(c.get("_id")) for c in ci_matches)
         raise ValueError(
-            f"Collection title '{value}' is ambiguous. Matching ids: {ids}. Use numeric id instead."
+            f"Collection title '{raw}' is ambiguous (case-insensitive). Matching ids: {ids}. "
+            "Use numeric id instead."
         )
-    return int(matches[0]["_id"])
+
+    available = ", ".join(sorted({c.get("title", "<untitled>") for c in collections}))
+    raise ValueError(
+        f"Collection '{raw}' not found. Tip: use collection id -1 for Unsorted or 0 for All bookmarks. "
+        f"Available collections: {available}"
+    )
 
 
 def count_raindrops_up_to(client: RaindropClient, collection_id: int, limit: int) -> int:
@@ -159,8 +185,9 @@ def collect_candidates(
 
     candidates: List[Dict[str, Any]] = []
     page = 0
+    stop_scan = False
 
-    while len(candidates) < max_count:
+    while len(candidates) < max_count and not stop_scan:
         items = client.list_raindrops(source_id, page=page, per_page=50, sort="created")
         if not items:
             break
@@ -176,13 +203,13 @@ def collect_candidates(
                 continue
 
             if cutoff is not None and created > cutoff:
-                # Since we query oldest-first, once we pass cutoff we can still continue only if API ignored sort.
-                pass
+                # We query oldest-first; once we cross cutoff, later pages are newer.
+                stop_scan = True
+                break
 
-            if cutoff is None or created <= cutoff:
-                candidates.append(item)
-                if len(candidates) >= max_count:
-                    break
+            candidates.append(item)
+            if len(candidates) >= max_count:
+                break
 
         page += 1
 
@@ -293,13 +320,24 @@ def main(argv: Iterable[str]) -> int:
     print(f"Found {len(candidates)} bookmarks to refresh from {source_id} -> {target_id}.")
 
     run_date = dt.datetime.now(dt.timezone.utc).date().isoformat()
-    cloned = 0
+    refreshed = 0
+    cloned_only = 0
 
     for item in candidates:
         rid = item.get("_id")
         title = item.get("title") or item.get("link") or "(untitled)"
         created = item.get("created", "unknown-date")
+        link = (item.get("link") or "").strip()
+
+        if not rid:
+            print(f"failed unknown-id: {title} -> missing _id", file=sys.stderr)
+            continue
+
         print(f"candidate {rid}: {title} ({created})")
+
+        if not link:
+            print(f"failed {rid}: {title} -> missing link", file=sys.stderr)
+            continue
 
         stamp = build_review_stamp(created=created, run_date=run_date)
 
@@ -315,7 +353,7 @@ def main(argv: Iterable[str]) -> int:
             else:
                 new_note = f"{new_note}\n\n{stamp}".strip()
 
-            wayback_url = build_wayback_url(item["link"])
+            wayback_url = build_wayback_url(link)
             archive_line = f"Wayback: {wayback_url}"
             if args.archive_link_field == "title":
                 new_title = f"{new_title} [{wayback_url}]"
@@ -323,7 +361,7 @@ def main(argv: Iterable[str]) -> int:
                 new_note = f"{new_note}\n\n{archive_line}".strip()
 
             payload: Dict[str, Any] = {
-                "link": item["link"],
+                "link": link,
                 "title": new_title,
                 "note": new_note,
                 "collection": {"$id": target_id},
@@ -331,17 +369,35 @@ def main(argv: Iterable[str]) -> int:
             if item.get("tags"):
                 payload["tags"] = item["tags"]
 
-            client.create_raindrop(payload)
-            client.delete_raindrop(int(rid))
-            cloned += 1
-            print(f"cloned+deleted {rid}: {title}")
+            created_item = client.create_raindrop(payload)
         except (RaindropApiError, TypeError, ValueError, KeyError) as e:
-            print(f"failed {rid}: {title} -> {e}", file=sys.stderr)
+            print(f"failed {rid}: {title} -> clone failed: {e}", file=sys.stderr)
+            continue
+
+        try:
+            client.delete_raindrop(int(rid))
+            refreshed += 1
+            print(f"cloned+deleted {rid}: {title}")
+        except (RaindropApiError, TypeError, ValueError) as e:
+            cloned_only += 1
+            new_id = created_item.get("item", {}).get("_id")
+            created_hint = f" (new clone id: {new_id})" if new_id else ""
+            print(
+                f"warning {rid}: cloned but source delete failed{created_hint} -> {e}",
+                file=sys.stderr,
+            )
 
     if args.dry_run:
         print("Dry run complete.")
     else:
-        print(f"Done. Refreshed {cloned}/{len(candidates)} bookmarks.")
+        if cloned_only:
+            print(
+                f"Done. Refreshed {refreshed}/{len(candidates)} bookmarks; "
+                f"{cloned_only} clone(s) need manual cleanup in source.",
+                file=sys.stderr,
+            )
+        else:
+            print(f"Done. Refreshed {refreshed}/{len(candidates)} bookmarks.")
 
     return 0
 
